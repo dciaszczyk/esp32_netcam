@@ -225,7 +225,7 @@ class State:
     def __init__(self, secret: str, admin: str | None):
         self.secret = secret.encode()
         self.admin = admin
-        self.udp = None             # transport UDP (ustawia Udp.connection_made)
+        self.esp_tx = None               # transport którym odpowiadamy
         self.esp_addr = None        # (host, port, flow, scope) ostatniego nadawcy z poprawnym MAC
         self.esp_seen = 0.0
         self.online = False
@@ -243,19 +243,19 @@ def notify(text: str):
 
 
 def ping():
-    """Mówi kamerze, ilu mamy widzów (0 = może nie wysyłać klatek) i że serwer żyje."""
-    if S.udp and S.esp_addr:
-        S.udp.sendto(sign(f"PING {len(S.viewers)}"), S.esp_addr)
+    """Mówi kamerze, ilu mamy klientów i że serwer żyje."""
+    if S.esp_tx and S.esp_addr:
+        S.esp_tx.sendto(sign(f"PING {len(S.viewers)}"), S.esp_addr)
 
 
 def send_command(cmd: str):
-    if S.udp and S.esp_addr:
-        S.udp.sendto(sign(f"CMD {cmd}"), S.esp_addr)
+    if S.esp_tx and S.esp_addr:
+        S.esp_tx.sendto(sign(f"CMD {cmd}"), S.esp_addr)
 
 
 #UDP (kamera)
 
-def on_control(data: bytes, addr):
+def on_control(data: bytes, addr, tx):
     body = unsign(data)
     if body is None:
         S.bad_mac += 1
@@ -263,13 +263,14 @@ def on_control(data: bytes, addr):
         return
     kind, _, rest = body.partition(" ")
     if kind in ("HELLO", "ALIVE", "LOG"):
+        #poprawny MAC = nadawca zna sekret, więc to nasza kamera
         S.esp_seen = time.monotonic()
         if S.esp_addr is None or addr[:2] != S.esp_addr[:2]:
             log.info("kamera znaleziona: %s", addr[:2])
-            S.esp_addr = addr
+            S.esp_addr, S.esp_tx = addr, tx      #zapamiętaj też, którym gniazdem (IPv6/IPv4) odpowiadać
             ping()
         if kind == "HELLO":
-            S.udp.sendto(sign(f"OFFER {rest}"), addr)    # odsyłamy nonce, więc ESP wie, że to odpowiedź
+            tx.sendto(sign(f"OFFER {rest}"), addr)    #odsyłamy nonce, więc ESP wie, że to odpowiedź
         elif kind == "LOG":
             log.info("ESP: %s", rest)
             broadcast([v.ws for v in S.viewers if v.admin], "log: " + rest)
@@ -296,33 +297,47 @@ def on_frame(data: bytes, addr):
 
 
 class Udp(asyncio.DatagramProtocol):
+    """Jedna instancja na gniazdo"""
+ 
     def connection_made(self, transport):
-        S.udp = transport
-
+        self.tx = transport
+ 
     def datagram_received(self, data, addr):
         if data[:1] == bytes([DATA]):
             on_frame(data, addr)
         else:
-            on_control(data, addr)
+            on_control(data, addr, self.tx)
 
 
-def make_udp_socket(port: int) -> socket.socket:
-    """Gniazdo UDP/IPv6 na porcie `port`, zapisane do multicastu GROUP na wszystkich
-    interfejsach."""
-    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("::", port))
-    group = socket.inet_pton(socket.AF_INET6, GROUP)
-    joined = []
-    for idx, name in socket.if_nameindex():
-        try:
-            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, group + struct.pack("@I", idx))
-            joined.append(name)
-        except OSError:
-            pass                    # interfejs bez IPv6/multicastu - pomijamy
-    log.info("UDP/IPv6 port %d, multicast %s na interfejsach: %s", port, GROUP, ", ".join(joined) or "BRAK!")
-    s.setblocking(False)
-    return s
+def make_udp_sockets(port: int) -> list:
+    """Gniazda UDP: IPv6 i IPv4. Jeśli system nie ma
+    IPv6, zostaje IPv4. Gniazda są osobne."""
+    socks = []
+    try:
+        s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s6.bind(("::", port))
+        group = socket.inet_pton(socket.AF_INET6, GROUP)
+        joined = []
+        for idx, name in socket.if_nameindex():
+            try:
+                s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, group + struct.pack("@I", idx))
+                joined.append(name)
+            except OSError:
+                pass                                  # interfejs bez IPv6/multicastu
+        s6.setblocking(False)
+        socks.append(s6)
+        log.info("UDP/IPv6 port %d, multicast %s na interfejsach: %s", port, GROUP, ", ".join(joined) or "BRAK!")
+    except OSError as e:
+        log.warning("IPv6 niedostępne (%s) - tylko IPv4", e)
+    s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s4.bind(("0.0.0.0", port))                        # odbiera też broadcast 255.255.255.255
+    s4.setblocking(False)
+    socks.append(s4)
+    log.info("UDP/IPv4 port %d (broadcast, zapas gdy sieć nie ma IPv6)", port)
+    return socks
 
 
 #WebSocket (przeglądarka)
@@ -427,18 +442,19 @@ async def main(args):
     global S
     S = State(args.secret, args.admin)
     loop = asyncio.get_running_loop()
-    await loop.create_datagram_endpoint(Udp, sock=make_udp_socket(args.port))
+    for sk in make_udp_sockets(args.port):
+        await loop.create_datagram_endpoint(Udp, sock=sk)
     async with serve(router, args.host, args.port, process_request=process_request,
                      max_size=2**21, ping_interval=20, ping_timeout=20, compression=None):
         log.info("strona: http://<adres-serwera>:%d/   sterowanie: %s", args.port,
                  "włączone (--admin)" if args.admin else "WYŁĄCZONE (brak --admin)")
         await asyncio.gather(housekeeping(), stats_task(args.stats))
-
-
+ 
+ 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default=None, help="adres nasłuchu HTTP/WS (domyślnie wszystkie, IPv4+IPv6)")
-    ap.add_argument("--port", type=int, default=8765, help="port UDP (kamera) i TCP (przeglądarka)")
+    ap.add_argument("--port", type=int, default=8765, help="port UDP (kamera) i TCP (przeglądarki)")
     ap.add_argument("--secret", required=True, help="wspólny sekret z ESP32 (discovery + podpisy komend)")
     ap.add_argument("--admin", default=None, help="hasło przeglądarki do wysyłania komend")
     ap.add_argument("--stats", type=float, default=5.0, help="co ile sekund log statystyk")

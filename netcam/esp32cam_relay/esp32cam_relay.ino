@@ -17,13 +17,14 @@
 #include <stdarg.h>
 #include "esp_camera.h"
 #include "esp_http_server.h"
+#include "esp_heap_caps.h"
 #include "lwip/sockets.h"
 #include "lwip/netif.h"
 #include "mbedtls/md.h"
 
 //stała konfiguracja
 
-const char*    WIFI_SSID    = "iprivate-4";
+const char*    WIFI_SSID    = "iprivate-44";
 const char*    WIFI_PASS    = "Tciaszczyk1980";
 const char*    SECRET       = "zmien-mnie";   // sekret powinien odpowiadać serwerowi
 const uint16_t SERVER_PORT  = 8765;           // port serwera
@@ -104,10 +105,11 @@ Knob knobs[] = {
 SemaphoreHandle_t camMutex;       //chroni kamerę przed jednoczesnym użyciem przez serwer HTTP i loop()
 httpd_handle_t    httpd = NULL;
 
-int          sock = -1;           //jedno gniazdo UDP/IPv6 do wszystkiego (discovery, dane, komendy)
-sockaddr_in6 srv;                 //adres serwera (razem z numerem interfejsu - scope id)
-bool         haveServer = false;  //czy znamy serwer
-bool         streaming  = false;  //serwer mówi, że są klienci
+struct Peer { int sock; sockaddr_storage addr; socklen_t len; };
+int  sock6 = -1, sock4 = -1;      // dwa gniazda UDP: IPv6 i v4 dla sieci bez v6
+Peer srv;                         // serwer po znalezieniu
+bool         haveServer = false;  // znamy serwer?
+bool         streaming  = false;  // serwer mówi, że są klienci
 uint32_t     lastServerRx = 0, nonce = 0;
 
 uint32_t frames = 0, bytes = 0, dropped = 0, sendMs = 0;   //liczniki do statystyk
@@ -116,7 +118,7 @@ uint32_t frames = 0, bytes = 0, dropped = 0, sendMs = 0;   //liczniki do statyst
 
 // Wypisuje na Serial i (jeśli jest połączenie z serwerem) odsyła do administratora w przeglądarce.
 
-void sendCtl(const sockaddr_in6& to, const char* body);
+void sendCtl(const Peer& to, const char* body);
 void say(const char* fmt, ...) {
   char b[200];
   va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
@@ -323,19 +325,29 @@ void readSerial() {
 // Używamy gniazd BSD wprost, bo klasy WiFiUDP/WiFiClient w wielu wersjach rdzenia nie mają IPv6.
 
 void netInit() {
-  sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-  sockaddr_in6 me = {};
-  me.sin6_family = AF_INET6;                 // adres = ::, port = 0 -> system wybierze port
-  bind(sock, (sockaddr*)&me, sizeof me);
+  sock6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock6 >= 0) {
+    sockaddr_in6 me = {};                    // adres ::, port 0 -> system wybierze port
+    me.sin6_family = AF_INET6;
+    bind(sock6, (sockaddr*)&me, sizeof me);
+  }
+  sock4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock4 >= 0) {
+    int on = 1;                              // bez tego lwIP nie pozwoli wysłać na 255.255.255.255
+    setsockopt(sock4, SOL_SOCKET, SO_BROADCAST, &on, sizeof on);
+    sockaddr_in me = {};                     // adres 0.0.0.0, port 0
+    me.sin_family = AF_INET;
+    bind(sock4, (sockaddr*)&me, sizeof me);
+  }
 }
 
 // Wysyła jeden datagram. Gdy lwIP chwilowo nie ma buforów (ENOMEM - Wi-Fi nie nadąża),
 // czeka 1 ms i ponawia; to naturalny hamulec dla szybkiego wysyłania klatek.
 
-bool udpSend(const sockaddr_in6& to, const void* data, size_t len) {
+bool udpSend(const Peer& to, const void* data, size_t len) {
   for (int i = 0; i < 50; i++) {
-    if (sendto(sock, data, len, 0, (const sockaddr*)&to, sizeof to) >= 0) return true;
-    if (errno != ENOMEM) return false;       //inny błąd (np. adres IPv6 jeszcze niegotowy)
+    if (sendto(to.sock, data, len, 0, (const sockaddr*)&to.addr, to.len) >= 0) return true;
+    if (errno != ENOMEM) return false;
     delay(1);
   }
   return false;
@@ -343,11 +355,36 @@ bool udpSend(const sockaddr_in6& to, const void* data, size_t len) {
 
 // Pakiet sterujący: "treść MAC".
 
-void sendCtl(const sockaddr_in6& to, const char* body) {
+void sendCtl(const Peer& to, const char* body) {
   char m[17], pkt[240];
   hmac16(body, m);
   int n = snprintf(pkt, sizeof pkt, "%s %s", body, m);
   udpSend(to, pkt, n);
+}
+
+// HELLO na multicast IPv6 ff12::ffff
+
+void helloV6(const char* body) {
+  sockaddr_in6 a = {};
+  a.sin6_family = AF_INET6;
+  a.sin6_port = htons(SERVER_PORT);
+  inet_pton(AF_INET6, GROUP, &a.sin6_addr);
+  a.sin6_scope_id = netif_default ? netif_get_index(netif_default) : 0; 
+  Peer p = {};
+  p.sock = sock6; p.len = sizeof a; memcpy(&p.addr, &a, sizeof a);
+  sendCtl(p, body);
+}
+ 
+// HELLO na broadcast IPv4 255.255.255.255.
+
+void helloV4(const char* body) {
+  sockaddr_in a = {};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(SERVER_PORT);
+  a.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+  Peer p = {};
+  p.sock = sock4; p.len = sizeof a; memcpy(&p.addr, &a, sizeof a);
+  sendCtl(p, body);
 }
 
 // Wysyła jedną klatkę JPEG jako serię pakietów.
@@ -372,63 +409,68 @@ bool sendFrame(const uint8_t* jpg, size_t len) {
   return true;
 }
 
-//Obsługa jednego odebranego pakietu sterującego (tekst "treść MAC").
+// Obsługa jednego odebranego pakietu sterującego.
 
-void onPacket(char* pkt, const sockaddr_in6& from) {
+void onPacket(char* pkt, const Peer& from) {
   char* sp = strrchr(pkt, ' ');
   if (!sp) return;
-  *sp = 0;                                   //pkt = treść, sp+1 = MAC
+  *sp = 0;                                   
   char m[17];
   hmac16(pkt, m);
-  if (strcmp(m, sp + 1)) return;             //zły MAC - ignorujemy
-
-  if (!haveServer) {                         //czekamy na odpowiedź na nasze HELLO
+  if (strcmp(m, sp + 1)) return;             // zły MAC = ignorujemy
+ 
+  if (!haveServer) {                         // czekamy na odpowiedź na nasze HELLO
     if (!strncmp(pkt, "OFFER ", 6) && strtoul(pkt + 6, 0, 16) == nonce) {
-      srv = from;                            //adres nadawcy (z portem i scope id) = adres serwera
+      srv = from;                            // adres nadawcy (z portem, scope id i gniazdem) = serwer
       haveServer = true;
       lastServerRx = millis();
-      say("[NET] znaleziono serwer");
+      say("[NET] znaleziono serwer (%s)", from.sock == sock6 ? "IPv6" : "IPv4");
     }
     return;
   }
   lastServerRx = millis();
-  if      (!strncmp(pkt, "PING ", 5)) streaming = atoi(pkt + 5) > 0;     //czy ktoś ogląda
+  if      (!strncmp(pkt, "PING ", 5)) streaming = atoi(pkt + 5) > 0;     // czy są klienci
   else if (!strncmp(pkt, "CMD ", 4))  handleCommand(pkt + 4, true);
+}
+ 
+// Odbiera wszystkie oczekujące pakiety z jednego gniazda.
+
+void drain(int fd) {
+  if (fd < 0) return;
+  char buf[300];
+  while (true) {
+    Peer from = {};
+    from.sock = fd;
+    from.len = sizeof from.addr;
+    int n = recvfrom(fd, buf, sizeof buf - 1, MSG_DONTWAIT, (sockaddr*)&from.addr, &from.len);
+    if (n <= 0) break;
+    buf[n] = 0;
+    onPacket(buf, from);
+  }
 }
 
 //Wywoływane w pętli: odbiera pakiety i dba o discovery / keep-alive.
 
 void netPoll() {
-  char buf[300];
-  sockaddr_in6 from;
-  socklen_t fl;
-  while (true) {
-    fl = sizeof from;
-    int n = recvfrom(sock, buf, sizeof buf - 1, MSG_DONTWAIT, (sockaddr*)&from, &fl);
-    if (n <= 0) break;
-    buf[n] = 0;
-    onPacket(buf, from);
-  }
-
+  drain(sock6);
+  drain(sock4);
+ 
   static uint32_t lastTx = 0;
   if (millis() - lastTx < 2000) return;
   lastTx = millis();
   if (haveServer) {
-    sendCtl(srv, "ALIVE");                   // serwer widzi, że żyjemy i kim jesteśmy
-    if (millis() - lastServerRx > 6000) {    // serwer milczy, znowu szukamy
+    sendCtl(srv, "ALIVE");                   // serwer widzi, że żyjemy i uczy się naszego adresu
+    if (millis() - lastServerRx > 6000) {    // serwer milczy, szukamy nowego
       haveServer = false; streaming = false;
       say("[NET] serwer zniknal - szukam");
     }
   } else {
-    sockaddr_in6 mc = {};                    //HELLO na multicast ff12::ffff
-    mc.sin6_family = AF_INET6;
-    mc.sin6_port = htons(SERVER_PORT);
-    inet_pton(AF_INET6, GROUP, &mc.sin6_addr);
-    mc.sin6_scope_id = netif_default ? netif_get_index(netif_default) : 0;   // przez który interfejs
-    nonce = esp_random();                    //losowa liczba: odpowiedź musi ją zawierać - wiemy że jest TRNG bo mamy włączone wifi (stąd bierze entropię)
+    nonce = esp_random();
     char b[24];
     snprintf(b, sizeof b, "HELLO %08x", (unsigned)nonce);
-    sendCtl(mc, b);
+    static bool tryV6 = true;                // co 2 s naprzemiennie: IPv6 multicast, IPv4 broadcast
+    if ((tryV6 && sock6 >= 0) || sock4 < 0) helloV6(b); else helloV4(b);
+    tryV6 = !tryV6;
   }
 }
 
